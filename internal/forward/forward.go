@@ -92,10 +92,20 @@ type IngressConfig struct {
 	Secret string
 }
 
+// Gateway is the outbound tool-call surface the dispatcher needs from
+// the MCP client. It is satisfied by *mcp.Client and by test stubs.
+type Gateway interface {
+	// CallTool calls a tool with already-stamped args.
+	CallTool(name string, args map[string]any) (json.RawMessage, error)
+	// CallToolWithOrigin calls a tool, stamping the Multica-origin
+	// markers (originKind=multica, originId=issueID) onto the args.
+	CallToolWithOrigin(name string, args map[string]any, issueID string) (json.RawMessage, error)
+}
+
 // Service is the forward dispatcher.
 type Service struct {
-	// Gateway is the outbound streamable-HTTP MCP client.
-	Gateway *mcp.Client
+	// Gateway is the outbound tool-call surface (streamable-HTTP MCP).
+	Gateway Gateway
 	// Links persists issue_task_links rows.
 	Links LinkStore
 	// Credentials mints sealed Paperclip agent credentials (tenant seal,
