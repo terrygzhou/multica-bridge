@@ -1,3 +1,4 @@
 .gocache/
 .gomodcache/
+.gopath/
 /bridge
