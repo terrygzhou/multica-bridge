@@ -3,10 +3,12 @@ package forward
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/multica-ai/bridge/internal/health"
 	"github.com/multica-ai/bridge/internal/mcp"
 	"github.com/multica-ai/bridge/internal/tenant"
 )
@@ -21,6 +23,9 @@ type fakeGateway struct {
 	taskExists func(originID string) bool
 	// createdTaskID is the task id returned by create_task.
 	createdTaskID string
+	// failCreate, when true, makes paperclip_create_task return a
+	// transient error (simulating a 5xx gateway failure).
+	failCreate bool
 }
 
 // record records a tools/call by name.
@@ -54,6 +59,9 @@ func (g *fakeGateway) CallToolWithOrigin(name string, args map[string]any, issue
 		}
 		return nil, nil // no task found
 	case "paperclip_create_task":
+		if g.failCreate {
+			return nil, errors.New("create_task: gateway 500")
+		}
 		return json.Marshal(map[string]string{"taskId": g.createdTaskID})
 	case "events_subscribe":
 		return json.Marshal(map[string]bool{"ok": true})
@@ -95,6 +103,12 @@ func (s *memStore) Insert(ctx context.Context, row LinkRow) error {
 	s.rows = append(s.rows, row)
 	cp := row
 	s.byIss[row.MulticaIssueID] = &cp
+	return nil
+}
+
+func (s *memStore) Fire(ctx context.Context, row LinkRow) error {
+	// No-op in the test fake; the production store sets
+	// issue_task_links.watchdog_fired_at.
 	return nil
 }
 
@@ -192,4 +206,156 @@ func TestDispatch_ReDispatchCreatesNoNewTask(t *testing.T) {
 	}
 	// A re-subscription is allowed (idempotent), so events_subscribe may be 1.
 	// But no second create_task.
+}
+
+// TestDispatch_Counters_New verifies that a first dispatch records a "new"
+// forward outcome (new=true, reused=false, failed=false).
+func TestDispatch_Counters_New(t *testing.T) {
+	gw := &fakeGateway{
+		createdTaskID: "task-1",
+		taskExists:    func(string) bool { return false },
+	}
+	store := newMemStore()
+	creds := &tenant.Issuer{Secret: []byte("test-secret")}
+	c := health.NewCounters()
+
+	svc := New(Service{
+		Gateway:     gw,
+		Links:       store,
+		Credentials: creds,
+		Now:         func() time.Time { return time.Unix(1000, 0) },
+		Deadline:    24 * time.Hour,
+		Ingress:     IngressConfig{URL: "https://ingress.example/events", Secret: "whsec_test"},
+		Counters:    c,
+	})
+
+	ticket := Ticket{Workspace: "ws1", IssueID: "issue-1", Title: "T", Body: "B", ProjectID: "proj1"}
+	agent := AgentPrincipal{AgentID: "agent-1", CompanyID: "co-1", ProjectID: "proj-p", WorkFolder: "wf"}
+
+	_, err := svc.Dispatch(context.Background(), ticket, agent)
+	if err != nil {
+		t.Fatalf("dispatch: %v", err)
+	}
+	s := c.Snapshot()
+	if s.Dispatch.Created != 1 {
+		t.Errorf("Dispatch.Created = %d, want 1", s.Dispatch.Created)
+	}
+	if s.Dispatch.Reused != 0 {
+		t.Errorf("Dispatch.Reused = %d, want 0", s.Dispatch.Reused)
+	}
+	if s.Dispatch.Failed != 0 {
+		t.Errorf("Dispatch.Failed = %d, want 0", s.Dispatch.Failed)
+	}
+}
+
+// TestDispatch_Counters_Reuse verifies that a dedup-hit dispatch records a
+// "reused" forward outcome (new=false, reused=true, failed=false).
+func TestDispatch_Counters_Reuse(t *testing.T) {
+	gw := &fakeGateway{
+		createdTaskID: "task-1",
+		taskExists:    func(string) bool { return true }, // dedup hit
+	}
+	store := newMemStore()
+	creds := &tenant.Issuer{Secret: []byte("test-secret")}
+	c := health.NewCounters()
+
+	svc := New(Service{
+		Gateway:     gw,
+		Links:       store,
+		Credentials: creds,
+		Now:         func() time.Time { return time.Unix(2000, 0) },
+		Deadline:    24 * time.Hour,
+		Ingress:     IngressConfig{URL: "https://ingress.example/events", Secret: "whsec_test"},
+		Counters:    c,
+	})
+
+	ticket := Ticket{Workspace: "ws1", IssueID: "issue-1", Title: "T", Body: "B", ProjectID: "proj1"}
+	agent := AgentPrincipal{AgentID: "agent-1", CompanyID: "co-1", ProjectID: "proj-p", WorkFolder: "wf"}
+
+	_, err := svc.Dispatch(context.Background(), ticket, agent)
+	if err != nil {
+		t.Fatalf("dispatch: %v", err)
+	}
+	s := c.Snapshot()
+	if s.Dispatch.Created != 0 {
+		t.Errorf("Dispatch.Created = %d, want 0", s.Dispatch.Created)
+	}
+	if s.Dispatch.Reused != 1 {
+		t.Errorf("Dispatch.Reused = %d, want 1", s.Dispatch.Reused)
+	}
+	if s.Dispatch.Failed != 0 {
+		t.Errorf("Dispatch.Failed = %d, want 0", s.Dispatch.Failed)
+	}
+}
+
+// TestDispatch_Counters_Failed verifies that a failed dispatch records a
+// "failed" forward outcome (new=false, reused=false, failed=true).
+func TestDispatch_Counters_Failed(t *testing.T) {
+	gw := &fakeGateway{
+		createdTaskID: "task-1",
+		taskExists:    func(string) bool { return false },
+	}
+	store := newMemStore()
+	creds := &tenant.Issuer{Secret: []byte("test-secret")}
+	c := health.NewCounters()
+
+	// Override the gateway to fail on create_task.
+	gw.calls = nil // reset
+	gw.failCreate = true
+
+	svc := New(Service{
+		Gateway:     gw,
+		Links:       store,
+		Credentials: creds,
+		Now:         func() time.Time { return time.Unix(1000, 0) },
+		Deadline:    24 * time.Hour,
+		Ingress:     IngressConfig{URL: "https://ingress.example/events", Secret: "whsec_test"},
+		Counters:    c,
+	})
+
+	ticket := Ticket{Workspace: "ws1", IssueID: "issue-1", Title: "T", Body: "B", ProjectID: "proj1"}
+	agent := AgentPrincipal{AgentID: "agent-1", CompanyID: "co-1", ProjectID: "proj-p", WorkFolder: "wf"}
+
+	_, err := svc.Dispatch(context.Background(), ticket, agent)
+	if err == nil {
+		t.Fatal("expected an error from a failed create_task, got nil")
+	}
+	s := c.Snapshot()
+	if s.Dispatch.Failed != 1 {
+		t.Errorf("Dispatch.Failed = %d, want 1", s.Dispatch.Failed)
+	}
+	if s.Dispatch.Created != 0 {
+		t.Errorf("Dispatch.Created = %d, want 0", s.Dispatch.Created)
+	}
+	if s.Dispatch.Reused != 0 {
+		t.Errorf("Dispatch.Reused = %d, want 0", s.Dispatch.Reused)
+	}
+}
+
+// TestDispatch_NilCounters verifies that a nil Counters pointer is safe
+// across all dispatch paths (no panic).
+func TestDispatch_NilCounters(t *testing.T) {
+	gw := &fakeGateway{
+		createdTaskID: "task-1",
+		taskExists:    func(string) bool { return false },
+	}
+	store := newMemStore()
+	creds := &tenant.Issuer{Secret: []byte("test-secret")}
+
+	svc := New(Service{
+		Gateway:     gw,
+		Links:       store,
+		Credentials: creds,
+		Now:         func() time.Time { return time.Unix(1000, 0) },
+		Deadline:    24 * time.Hour,
+		Ingress:     IngressConfig{URL: "https://ingress.example/events", Secret: "whsec_test"},
+		Counters:    nil, // nil-safe path
+	})
+
+	ticket := Ticket{Workspace: "ws1", IssueID: "issue-1", Title: "T", Body: "B", ProjectID: "proj1"}
+	agent := AgentPrincipal{AgentID: "agent-1", CompanyID: "co-1", ProjectID: "proj-p", WorkFolder: "wf"}
+
+	if _, err := svc.Dispatch(context.Background(), ticket, agent); err != nil {
+		t.Fatalf("dispatch with nil counters: %v", err)
+	}
 }

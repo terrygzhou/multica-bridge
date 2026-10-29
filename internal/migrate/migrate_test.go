@@ -130,6 +130,7 @@ func TestUpIsIdempotent(t *testing.T) {
 		"004_issue_task_links_origin.sql",
 		"005_issue_task_links_paperclip_task.sql",
 		"006_projects_paperclip_project.sql",
+		"007_issue_task_links_watchdog_fired_at.sql",
 	}}
 	runner2 := OpenDir(stub2, dir)
 	if err := runner2.Up(ctx); err != nil {

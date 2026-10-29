@@ -17,6 +17,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+
+	"github.com/multica-ai/bridge/internal/health"
 )
 
 func main() {
@@ -29,20 +31,17 @@ func main() {
 	}
 }
 
-// run wires up the service's components. The skeleton wires only the
-// health endpoints; forward, ingress, watchdog, dirsync, and workfolder
-// are composed here as they land (T009-T020).
+// run wires up the service's components. The health server owns the
+// liveness/readiness/metrics endpoints and the shared counter set that
+// the forward, ingress, and watchdog services record outcomes into
+// (B6, T020).
 func run(ctx context.Context) error {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok\n"))
-	})
-	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
-		// Postgres-backed readiness is added with the config store.
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ready\n"))
-	})
+	// One counter set is shared across all services so /metrics is a
+	// single source of truth for deadline misses, dispatch outcomes,
+	// and ingress delivery.
+	counters := health.NewCounters()
+	hl := health.NewServer(counters)
+	mux := hl.Handler()
 
 	srv := &http.Server{Addr: addrFromEnv(), Handler: mux}
 

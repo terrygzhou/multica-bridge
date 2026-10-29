@@ -21,6 +21,8 @@ import (
 	"net/http"
 	"strconv"
 	"time"
+
+	"github.com/multica-ai/bridge/internal/health"
 )
 
 // MaxBodyBytes is the Multica ingress body cap (256 KiB). The client
@@ -71,6 +73,9 @@ type Client struct {
 	cfg      ClientConfig
 	http     *http.Client
 	now      func() time.Time
+	// Counters receives ingress delivery metrics (B6, T020). Nil-safe;
+	// leave nil for clients that do not record metrics.
+	Counters *health.Counters
 }
 
 // NewClient builds a Client. Retries/Backoff default to 3 / 100ms when
@@ -136,13 +141,16 @@ func (c *Client) Post(ev Event) (*Response, error) {
 				last = nil
 				continue
 			}
+			c.Counters.RecordIngress(false, false, true)
 			return nil, fmt.Errorf("ingress: POST: %w", err)
 		}
 		last = resp
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			c.Counters.RecordIngress(true, false, false)
 			return resp, nil
 		}
 		if resp.Permanent {
+			c.Counters.RecordIngress(false, true, false)
 			return resp, nil
 		}
 		if attempt < c.cfg.Retries {
@@ -151,8 +159,12 @@ func (c *Client) Post(ev Event) (*Response, error) {
 		}
 	}
 	if last != nil {
+		// All retry attempts returned a transient 5xx; record the
+		// transient outcome once for the whole Post() call.
+		c.Counters.RecordIngress(false, false, true)
 		return last, nil
 	}
+	c.Counters.RecordIngress(false, false, true)
 	return nil, fmt.Errorf("ingress: all attempts failed")
 }
 

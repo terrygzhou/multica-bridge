@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/multica-ai/bridge/internal/health"
 	"github.com/multica-ai/bridge/internal/mcp"
 	"github.com/multica-ai/bridge/internal/tenant"
 )
@@ -81,6 +82,13 @@ type LinkStore interface {
 	GetByIssue(ctx context.Context, issueID string) (*LinkRow, error)
 	// Insert creates a new link row.
 	Insert(ctx context.Context, row LinkRow) error
+	// Fire marks a link row as fired by the deadline watchdog (FR-009,
+	// T018). It sets the watchdog_fired_at timestamp atomically; a row
+	// whose watchdog_fired_at is already set is not re-claimed.
+	//
+	// Fire is idempotent: the second call for the same row is a no-op
+	// and returns nil.
+	Fire(ctx context.Context, row LinkRow) error
 }
 
 // IngressConfig configures the webhook delivery target for subscribe_events.
@@ -118,6 +126,8 @@ type Service struct {
 	Deadline time.Duration
 	// Ingress is the webhook delivery target for subscribe_events.
 	Ingress IngressConfig
+	// Counters receives dispatch outcome metrics (B6, T020). Nil-safe.
+	Counters *health.Counters
 }
 
 // New wraps the pieces into a Service.
@@ -158,6 +168,7 @@ type DispatchResult struct {
 func (s *Service) Dispatch(ctx context.Context, ticket Ticket, agent AgentPrincipal) (*DispatchResult, error) {
 	cred, digest, err := s.resolveCredential(agent, ticket)
 	if err != nil {
+		s.Counters.RecordForward(false, false, true)
 		return nil, fmt.Errorf("forward: resolve credential: %w", err)
 	}
 	_ = cred // The credential is used by the gateway's Bearer token; the
@@ -168,11 +179,13 @@ func (s *Service) Dispatch(ctx context.Context, ticket Ticket, agent AgentPrinci
 	// Dedup check: read_task by origin pair.
 	taskID, reused, err := s.lookupOrCreate(ctx, ticket, agent, digest)
 	if err != nil {
+		s.Counters.RecordForward(false, false, true)
 		return nil, err
 	}
 
 	// Subscribe events to the Multica ingress.
 	if err := s.subscribe(ctx, taskID, agent.CompanyID, ticket.IssueID); err != nil {
+		s.Counters.RecordForward(false, false, true)
 		return nil, fmt.Errorf("forward: subscribe events: %w", err)
 	}
 
@@ -185,9 +198,11 @@ func (s *Service) Dispatch(ctx context.Context, ticket Ticket, agent AgentPrinci
 		DeadlineAt:      deadline,
 	}
 	if err := s.Links.Insert(ctx, row); err != nil {
+		s.Counters.RecordForward(false, false, true)
 		return nil, fmt.Errorf("forward: insert link row: %w", err)
 	}
 
+	s.Counters.RecordForward(!reused, reused, false)
 	return &DispatchResult{TaskID: taskID, Reused: reused}, nil
 }
 
